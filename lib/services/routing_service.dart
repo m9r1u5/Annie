@@ -167,7 +167,7 @@ class RoutingService {
     if (excludable.isNotEmpty) {
       try {
         final body = _body(from, to, headingDeg, exclude: excludable, vias: vias);
-        result = _parse(await _post(body));
+        result = _parse(await _postVia(body));
         result.request = body;
       } on RoutingException catch (e) {
         if (e.offline) rethrow;
@@ -178,7 +178,7 @@ class RoutingService {
     }
     if (result == null) {
       final body = _body(from, to, headingDeg, alternates: zones.isEmpty ? 0 : 2, vias: vias);
-      final j = await _post(body);
+      final j = await _postVia(body);
       final options = <RouteResult>[_parse(j)..request = (Map.of(body)..remove('alternates'))];
       for (final alt in (j['alternates'] as List?) ?? const []) {
         try {
@@ -292,14 +292,14 @@ class RoutingService {
     if (excludable.isNotEmpty) {
       try {
         final body = _body(from, to, headingDeg, exclude: excludable, alternates: 2, vias: vias);
-        options = parseAll(await _post(body), body);
+        options = parseAll(await _postVia(body), body);
       } on RoutingException catch (e) {
         if (e.offline) rethrow;
       }
     }
     if (options.isEmpty) {
       final body = _body(from, to, headingDeg, alternates: 2, vias: vias);
-      options = parseAll(await _post(body), body);
+      options = parseAll(await _postVia(body), body);
     }
     for (final o in options) {
       o.hits = findZoneHits(o.points, zones);
@@ -421,6 +421,81 @@ class RoutingService {
     // The router can only offer alternatives between two points.
     if (alternates > 0 && vias.isEmpty && locations == null) body['alternates'] = alternates;
     return body;
+  }
+
+  /// Routes with via towns, then removes "spurs": where the route drives into
+  /// a via town and comes back out the same way, the via is moved to the road
+  /// just before the turn-off, so you carry on past (e.g. N3 -> N2 past Durban).
+  Future<Map<String, dynamic>> _postVia(Map<String, dynamic> body) async {
+    final j = await _post(body);
+    final locs = (body['locations'] as List).cast<Map<String, dynamic>>();
+    if (!locs.any((l) => l['type'] == 'through')) return j;
+    final List<GeoPoint> pts;
+    try {
+      pts = _parse(j).points;
+    } catch (_) {
+      return j;
+    }
+    if (pts.length < 3) return j;
+    final cum = cumulativeDistances(pts);
+    var changed = false;
+    final newLocs = <Map<String, dynamic>>[];
+    for (final l in locs) {
+      if (l['type'] != 'through') {
+        newLocs.add(l);
+        continue;
+      }
+      final v = GeoPoint((l['lat'] as num).toDouble(), (l['lon'] as num).toDouble());
+      final fix = _spurJunction(pts, cum, v);
+      if (fix == null) {
+        newLocs.add(l);
+        continue;
+      }
+      changed = true;
+      newLocs.add({
+        'lat': fix.$1.lat,
+        'lon': fix.$1.lon,
+        'type': 'through',
+        'heading': fix.$2.round(),
+        'heading_tolerance': 45,
+      });
+    }
+    if (!changed) return j;
+    try {
+      return await _post({...body, 'locations': newLocs});
+    } catch (_) {
+      return j;
+    }
+  }
+
+  /// If the route goes in towards [v] and comes back out the same road,
+  /// returns a point on the way in about 300 m before you'd turn off, and the
+  /// direction of travel there. Null if there's no such detour.
+  (GeoPoint, double)? _spurJunction(List<GeoPoint> pts, List<double> cum, GeoPoint v) {
+    final sn = snapToLine(pts, v);
+    final tip = (sn.fraction < 0.5 ? sn.segment : sn.segment + 1).clamp(1, pts.length - 2);
+    // The way back out (next 40 km).
+    var outEnd = tip;
+    while (outEnd < pts.length - 1 && cum[outEnd] - cum[tip] < 40000) {
+      outEnd++;
+    }
+    // Walk back along the way in while it runs alongside the way out.
+    var k = tip - 1;
+    var lastClose = tip;
+    while (k >= 0 && cum[tip] - cum[k] < 40000) {
+      final d = snapToLine(pts, pts[k], from: tip, to: outEnd).offRouteM;
+      if (d > 120) break;
+      lastClose = k;
+      k--;
+    }
+    if (k < 0 || cum[tip] - cum[k] >= 40000) return null; // never split: not a detour
+    if (cum[tip] - cum[lastClose] < 400) return null; // no real detour
+    var q = k;
+    while (q > 1 && cum[k] - cum[q] < 300) {
+      q--;
+    }
+    if (q < 1) return null;
+    return (pts[q], bearingDeg(pts[q - 1], pts[q]));
   }
 
   /// Like [_post], but if a "pass by" town has no main road nearby, retries
