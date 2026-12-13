@@ -66,6 +66,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // Towns/places to drive through on the way, in order
   List<Place> _vias = [];
+  final Set<Place> _hwVias = {}; // vias to pass on the highway
+
+  List<GeoPoint> get _viaPts =>
+      _vias.map((v) => _hwVias.contains(v) ? ViaPoint(v.lat, v.lon, highway: true) : v.point).toList();
 
   // Route options to choose from before you drive
   List<RouteResult> _options = [];
@@ -481,7 +485,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       final options = await s.routing.routeOptions(from, place.point,
           headingDeg: (_pos?.heading ?? -1) >= 0 ? _pos!.heading : null,
-          vias: _vias.map((v) => v.point).toList());
+          vias: _viaPts);
       if (!mounted) return;
       final r = options.first;
       setState(() {
@@ -515,11 +519,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       RouteResult r;
       try {
         r = await s.routing.route(from, dest.point,
-            headingDeg: heading, vias: _vias.map((v) => v.point).toList());
+            headingDeg: heading, vias: _viaPts);
       } catch (_) {
         // Try once more without the driving direction (it can confuse the
         // router on big interchanges and when GPS direction is off).
-        r = await s.routing.route(from, dest.point, vias: _vias.map((v) => v.point).toList());
+        r = await s.routing.route(from, dest.point, vias: _viaPts);
       }
       if (!mounted || _mode != Mode.driving) return;
       _route = r;
@@ -582,8 +586,56 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           builder: (_) => SearchScreen(near: _here, title: 'Pass which town on the way?')),
     );
     if (place == null || !mounted) return;
-    setState(() => _vias = [..._vias, place]);
+    final hw = await _askViaMode(place, false);
+    if (hw == null || !mounted) return;
+    setState(() {
+      _vias = [..._vias, place];
+      if (hw) _hwVias.add(place);
+    });
     _routeTo(dest, keepVias: true);
+  }
+
+  /// How to pass a via town: on the highway nearby, or the nearest main road.
+  /// Returns true for highway, false for main road, null if cancelled.
+  Future<bool?> _askViaMode(Place v, bool current, {bool canMove = false}) {
+    return showModalBottomSheet<bool>(
+      context: context,
+      showDragHandle: true,
+      builder: (c) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: Text('How to pass ${v.name}?',
+                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+          ),
+          ListTile(
+            leading: const Icon(Icons.add_road),
+            title: const Text('Stay on the highway', style: TextStyle(fontWeight: FontWeight.w600)),
+            subtitle: Text('Use the N-road / motorway near ${v.name}, never into town. Best for cities like Durban.'),
+            trailing: current ? const Icon(Icons.check) : null,
+            onTap: () => Navigator.pop(c, true),
+          ),
+          ListTile(
+            leading: const Icon(Icons.location_city),
+            title: const Text('Nearest main road', style: TextStyle(fontWeight: FontWeight.w600)),
+            subtitle: const Text('Pass right by the town on its main road or bypass. Best for small towns.'),
+            trailing: current ? null : const Icon(Icons.check),
+            onTap: () => Navigator.pop(c, false),
+          ),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+  }
+
+  /// Tap a via chip: change how to pass it.
+  Future<void> _editVia(int i) async {
+    final v = _vias[i];
+    final hw = await _askViaMode(v, _hwVias.contains(v));
+    if (hw == null || !mounted || hw == _hwVias.contains(v)) return;
+    setState(() => hw ? _hwVias.add(v) : _hwVias.remove(v));
+    final dest = _dest;
+    if (dest != null) _routeTo(dest, keepVias: true);
   }
 
   void _removeVia(int i) {
@@ -640,11 +692,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 backgroundColor: cs.primary,
                 child: Text('${i + 1}', style: TextStyle(color: cs.onPrimary, fontSize: 12)),
               ),
-              label: Text(_vias[i].name, overflow: TextOverflow.ellipsis),
+              label: Row(mainAxisSize: MainAxisSize.min, children: [
+                Flexible(child: Text(_vias[i].name, overflow: TextOverflow.ellipsis)),
+                if (_hwVias.contains(_vias[i])) ...[
+                  const SizedBox(width: 4),
+                  Icon(Icons.add_road, size: 16, color: cs.primary),
+                ],
+              ]),
               onDeleted: () => _removeVia(i),
-              // Long-press to move it earlier in the order.
-              onPressed: i == 0 ? null : () => _moveVia(i, -1),
-              tooltip: i == 0 ? null : 'Tap to move earlier',
+              // Tap: highway or main road. Long-press: move it earlier.
+              onPressed: () => _editVia(i),
+              tooltip: 'Tap: how to pass it',
             ),
           ActionChip(
             avatar: const Icon(Icons.add_road, size: 18),

@@ -108,6 +108,9 @@ class RoutingService {
   MapPackService? packs;
   bool _lastOffline = false;
 
+  /// How wide to look for a highway near a "stay on the highway" via town.
+  static const highwayViaM = 15000;
+
   /// A "via" town counts as passed if the route comes this close to it anyway.
   /// Big cities have their highways several km from the centre (Durban: N2/N3
   /// at EB Cloete), so routing to the centre would drive you into town.
@@ -121,6 +124,7 @@ class RoutingService {
     String k(GeoPoint g) => '${g.lat.toStringAsFixed(4)},${g.lon.toStringAsFixed(4)}';
     var keep = List<GeoPoint>.of(vias);
     for (final v in vias) {
+      if (v is ViaPoint && v.highway) continue; // you chose the highway: keep it
       final key = '${k(to)}|${k(v)}';
       var onWay = _viaOnWay[key];
       if (onWay == null) {
@@ -376,14 +380,25 @@ class RoutingService {
             // Towns you chose to drive through, in order (no stop there).
             // "Pass by": any main road within 2.5 km of the town counts, so
             // the route uses the bypass / main road and never goes into town.
+            // "Stay on the highway": any motorway/N-road within 15 km counts,
+            // so you pass a big city on its highways (e.g. N3/N2 past Durban).
             for (final v in vias)
-              {
-                'lat': v.lat,
-                'lon': v.lon,
-                'type': 'through',
-                'radius': 2500,
-                if (viaRoads.isNotEmpty) 'search_filter': {'min_road_class': viaRoads},
-              },
+              if (v is ViaPoint && v.highway)
+                {
+                  'lat': v.lat,
+                  'lon': v.lon,
+                  'type': 'through',
+                  'radius': highwayViaM,
+                  'search_filter': {'min_road_class': 'trunk'},
+                }
+              else
+                {
+                  'lat': v.lat,
+                  'lon': v.lon,
+                  'type': 'through',
+                  'radius': 2500,
+                  if (viaRoads.isNotEmpty) 'search_filter': {'min_road_class': viaRoads},
+                },
             {'lat': to.lat, 'lon': to.lon},
           ],
       'costing': 'auto',
@@ -536,4 +551,11 @@ class RoutingService {
       ((summary['time'] as num?) ?? 0).toDouble(),
     );
   }
+}
+
+/// A town to pass on the way. [highway]: stay on the nearby highway
+/// (motorway / N-road) instead of the nearest main road.
+class ViaPoint extends GeoPoint {
+  final bool highway;
+  const ViaPoint(super.lat, super.lon, {this.highway = false});
 }
