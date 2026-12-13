@@ -108,10 +108,41 @@ class RoutingService {
   MapPackService? packs;
   bool _lastOffline = false;
 
+  /// A "via" town counts as passed if the route comes this close to it anyway.
+  /// Big cities have their highways several km from the centre (Durban: N2/N3
+  /// at EB Cloete), so routing to the centre would drive you into town.
+  static const passByM = 8000.0;
+  final Map<String, bool> _viaOnWay = {};
+
+  /// Leaves out via towns your route already passes without them, so you
+  /// stay on the highway past a city instead of driving into it.
+  Future<List<GeoPoint>> _passVias(GeoPoint from, GeoPoint to, List<GeoPoint> vias, double? headingDeg) async {
+    if (vias.isEmpty) return vias;
+    String k(GeoPoint g) => '${g.lat.toStringAsFixed(4)},${g.lon.toStringAsFixed(4)}';
+    var keep = List<GeoPoint>.of(vias);
+    for (final v in vias) {
+      final key = '${k(to)}|${k(v)}';
+      var onWay = _viaOnWay[key];
+      if (onWay == null) {
+        try {
+          final others = keep.where((x) => !identical(x, v)).toList();
+          final r = _parse(await _post(_body(from, to, headingDeg, vias: others)));
+          onWay = snapToLine(r.points, v).offRouteM <= passByM;
+        } catch (_) {
+          onWay = false;
+        }
+        _viaOnWay[key] = onWay;
+      }
+      if (onWay) keep = keep.where((x) => !identical(x, v)).toList();
+    }
+    return keep;
+  }
+
   /// Finds a route that stays out of your active avoid zones.
   /// If that's impossible, returns the best route anyway with [RouteResult.hits]
   /// filled in so the app can warn you before you drive.
   Future<RouteResult> route(GeoPoint from, GeoPoint to, {double? headingDeg, List<GeoPoint> vias = const []}) async {
+    vias = await _passVias(from, to, vias, headingDeg);
     final zones = settings.activeZones();
     final notes = <String>[];
     // A zone around your start or destination can't be avoided completely.
@@ -224,6 +255,7 @@ class RoutingService {
   /// Up to 3 different routes to choose from, safest first then quickest.
   Future<List<RouteResult>> routeOptions(GeoPoint from, GeoPoint to,
       {double? headingDeg, List<GeoPoint> vias = const []}) async {
+    vias = await _passVias(from, to, vias, headingDeg);
     final zones = settings.activeZones();
     final notes = <String>[];
     final excludable = <ActiveZone>[];
