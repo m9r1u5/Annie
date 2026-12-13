@@ -220,6 +220,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           value: st.autoFaster,
           onChanged: st.hasTraffic ? (v) => _set((x) => x.autoFaster = v) : null,
         ),
+        _header('Saved places'),
+        SwitchListTile(
+          title: const Text('Show saved places on the map'),
+          subtitle: const Text('Blue star pins. Tap one to drive there.'),
+          value: st.favsOnMap,
+          onChanged: (v) => _set((x) => x.favsOnMap = v),
+        ),
         _header('Trail'),
         SwitchListTile(
           title: const Text('Record my trail'),

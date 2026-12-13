@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:math' show Point;
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -11,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../main.dart';
 import '../services/nav_engine.dart';
+import '../services/place_share.dart';
 import '../services/routing_service.dart';
 import '../services/settings.dart';
 import '../services/trail_service.dart';
@@ -147,12 +150,173 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _styleNight = night;
       _buildStyle();
     }
+    _drawFavourites(); // saved places added, renamed or removed
     if (mounted) setState(() {});
   }
 
   Future<void> _onStyleLoaded() async {
     await _drawRoute();
     await _apply3dBuildings();
+    _favImageReady = false; // a new style forgets its images
+    await _drawFavourites(force: true);
+  }
+
+  // ---------------- Saved places on the map ----------------
+
+  final Map<String, Place> _symbolToFav = {};
+  String _favSig = '';
+  bool _favImageReady = false;
+
+  /// Blue pin with a white star, like TomTom's.
+  Future<Uint8List> _favPinPng() async {
+    const w = 120.0, h = 150.0, cx = 60.0, cy = 60.0;
+    final rec = ui.PictureRecorder();
+    final c = Canvas(rec, const Rect.fromLTWH(0, 0, w, h));
+    c.drawCircle(const Offset(cx, cy + 4), 54,
+        Paint()
+          ..color = const Color(0x55000000)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5));
+    final white = Paint()..color = Colors.white;
+    c.drawPath(
+        Path()
+          ..moveTo(cx - 22, cy + 46)
+          ..lineTo(cx + 22, cy + 46)
+          ..lineTo(cx, h - 8)
+          ..close(),
+        white);
+    c.drawCircle(const Offset(cx, cy), 54, white);
+    c.drawCircle(const Offset(cx, cy), 45, Paint()..color = const Color(0xFF1E88E5));
+    final star = Path();
+    for (var i = 0; i < 10; i++) {
+      final r = i.isEven ? 28.0 : 12.5;
+      final a = -math.pi / 2 + i * math.pi / 5;
+      final x = cx + r * math.cos(a), y = cy + 2 + r * math.sin(a);
+      if (i == 0) {
+        star.moveTo(x, y);
+      } else {
+        star.lineTo(x, y);
+      }
+    }
+    star.close();
+    c.drawPath(star, white);
+    final img = await rec.endRecording().toImage(w.toInt(), h.toInt());
+    final data = await img.toByteData(format: ui.ImageByteFormat.png);
+    return data!.buffer.asUint8List();
+  }
+
+  /// Puts your saved places on the map as star pins (only redraws on change).
+  Future<void> _drawFavourites({bool force = false}) async {
+    final m = _map;
+    if (m == null) return;
+    final st = s.settings;
+    final favs = st.favsOnMap ? List<Place>.of(st.favourites) : const <Place>[];
+    final sig = favs.map((f) => '${f.name}|${f.lat}|${f.lon}').join(';');
+    if (!force && sig == _favSig) return;
+    _favSig = sig;
+    try {
+      if (!_favImageReady) {
+        await m.addImage('sr-fav', await _favPinPng());
+        _favImageReady = true;
+      }
+      try {
+        await (m as dynamic).setSymbolIconAllowOverlap(true);
+        await (m as dynamic).setSymbolIconIgnorePlacement(true);
+      } catch (_) {}
+      await m.clearSymbols();
+      _symbolToFav.clear();
+      if (favs.isEmpty) return;
+      final syms = await m.addSymbols([
+        for (final f in favs)
+          SymbolOptions(
+            geometry: LatLng(f.lat, f.lon),
+            iconImage: 'sr-fav',
+            iconSize: 0.42,
+            iconAnchor: 'bottom',
+          ),
+      ]);
+      for (var i = 0; i < syms.length && i < favs.length; i++) {
+        _symbolToFav[syms[i].id] = favs[i];
+      }
+    } catch (_) {
+      _favSig = ''; // try again next time
+    }
+  }
+
+  /// Tapped a star: name, address and a Drive button.
+  Future<void> _onFavTapped(Symbol sym) async {
+    final f = _symbolToFav[sym.id];
+    if (f == null || !mounted) return;
+    final here = _here;
+    final dist = here == null ? null : formatDistance(distanceM(here, f.point));
+    final driving = _mode == Mode.driving;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (c) {
+        final cs = Theme.of(c).colorScheme;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 12, 16),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                const CircleAvatar(
+                    backgroundColor: Color(0xFF1E88E5), child: Icon(Icons.star, color: Colors.white)),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(f.name, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                    if (f.address.isNotEmpty && f.address != f.name)
+                      Text(f.address,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: cs.onSurfaceVariant, fontSize: 15)),
+                    if (dist != null)
+                      Text(dist, style: TextStyle(color: cs.onSurfaceVariant, fontWeight: FontWeight.w600)),
+                  ]),
+                ),
+                PopupMenuButton<String>(
+                  onSelected: (v) => Navigator.pop(c, v),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'share', child: Text('Share')),
+                    PopupMenuItem(value: 'rename', child: Text('Rename')),
+                    PopupMenuItem(value: 'delete', child: Text('Remove from Saved')),
+                  ],
+                ),
+              ]),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                  onPressed: () => Navigator.pop(c, 'drive'),
+                  icon: const Icon(Icons.directions_car),
+                  label: Text(driving ? 'Go here instead' : 'Drive'),
+                ),
+              ),
+            ]),
+          ),
+        );
+      },
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'drive':
+        if (driving) _cancel();
+        _routeTo(f);
+      case 'share':
+        Share.share(PlaceShare.message([f]), subject: f.name);
+      case 'rename':
+        final name = await askPlaceName(context, f.name, title: 'Rename');
+        if (name == null) return;
+        s.settings.removeFavourite(f);
+        s.settings.saveFavourite(Place(name, f.address, f.lat, f.lon));
+        _toast('Renamed to "$name".');
+      case 'delete':
+        s.settings.removeFavourite(f);
+        _toast('Removed "${f.name}" from Saved.');
+    }
   }
 
   Future<void> _apply3dBuildings() async {
@@ -1091,6 +1255,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 onMapCreated: (c) {
                   _map = c;
                   c.onLineTapped.add(_onLineTapped);
+                  c.onSymbolTapped.add(_onFavTapped);
                 },
                 onStyleLoadedCallback: _onStyleLoaded,
                 onMapLongClick: (Point<double> point, LatLng latLng) {
