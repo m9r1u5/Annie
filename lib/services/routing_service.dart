@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -301,6 +302,13 @@ class RoutingService {
       final body = _body(from, to, headingDeg, alternates: 2, vias: vias);
       options = parseAll(await _postVia(body), body);
     }
+    // With via towns the router gives only one route: find other ways for
+    // each stretch between stops (like TomTom's grey alternatives).
+    if (vias.isNotEmpty && options.length == 1) {
+      try {
+        options.addAll(await _viaAlternatives(options.first, vias, headingDeg, excludable));
+      } on RoutingException catch (_) {}
+    }
     for (final o in options) {
       o.hits = findZoneHits(o.points, zones);
       o.notes = notes;
@@ -309,7 +317,7 @@ class RoutingService {
     // Drop near-identical options (same length within 2% and same main roads).
     final unique = <RouteResult>[];
     for (final o in options) {
-      if (unique.any((u) => (u.totalM - o.totalM).abs() < o.totalM * 0.02 && u.via == o.via)) continue;
+      if (unique.any((u) => (u.totalM - o.totalM).abs() < o.totalM * 0.02 && u.via == o.via && _samePath(u, o))) continue;
       unique.add(o);
     }
     unique.sort((a, b) {
@@ -319,6 +327,107 @@ class RoutingService {
       return a.totalS.compareTo(b.totalS);
     });
     return unique.take(3).toList();
+  }
+
+  /// True if [a] and [b] follow (almost) the same roads.
+  bool _samePath(RouteResult a, RouteResult b) {
+    final step = math.max(1, a.points.length ~/ 150);
+    var n = 0, near = 0;
+    for (var i = 0; i < a.points.length; i += step) {
+      n++;
+      if (snapToLine(b.points, a.points[i]).offRouteM < 60) near++;
+    }
+    return n == 0 || near >= n * 0.97;
+  }
+
+  /// Other routes that still pass every via town: for each stretch between
+  /// stops, asks the router for alternatives and swaps the best one in.
+  Future<List<RouteResult>> _viaAlternatives(
+      RouteResult main, List<GeoPoint> vias, double? headingDeg, List<ActiveZone> exclude) async {
+    final pts = main.points;
+    final cum = main.cum;
+    if (pts.length < 3) return const [];
+    // Where the route passes each via town, in order.
+    final idx = <int>[0];
+    for (final v in vias) {
+      final sn = snapToLine(pts, v, from: idx.last);
+      idx.add(math.max(idx.last, math.min(sn.segment + 1, pts.length - 1)));
+    }
+    idx.add(pts.length - 1);
+    final cands = <(double, int, int, List<GeoPoint>)>[];
+    for (var i = 0; i + 1 < idx.length; i++) {
+      final a = idx[i], b = idx[i + 1];
+      if (b <= a || cum[b] - cum[a] < 5000) continue;
+      try {
+        final heading = i == 0 ? headingDeg : bearingDeg(pts[a], pts[math.min(a + 1, b)]);
+        final body = _body(pts[a], pts[b], heading, exclude: exclude, alternates: 2);
+        final j = await _post(body);
+        final primary = _parse(j);
+        for (final alt in (j['alternates'] as List?) ?? const []) {
+          final r = _parse(alt as Map<String, dynamic>);
+          final extra = r.totalS - primary.totalS;
+          if (extra > primary.totalS * 0.35 + 600) continue; // far too slow
+          cands.add((extra, a, b, r.points));
+        }
+      } on RoutingException catch (e) {
+        if (e.offline) rethrow;
+      } catch (_) {}
+    }
+    cands.sort((x, y) => x.$1.compareTo(y.$1));
+    final out = <RouteResult>[];
+    for (final c in cands) {
+      if (out.length >= 2) break;
+      final (_, a, b, leg) = c;
+      final path = [...pts.sublist(0, a + 1), ...leg.skip(1).take(leg.length - 2), ...pts.sublist(b)];
+      final altStart = a, altEnd = a + leg.length - 1;
+      final shift = (leg.length - 1) - (b - a);
+      // Through points: where you pass each via town, plus a few along the
+      // new stretch so the router follows it.
+      final keep = <int>{};
+      for (var k = 1; k < idx.length - 1; k++) {
+        keep.add(idx[k] <= a ? idx[k] : idx[k] + shift);
+      }
+      final pcum = cumulativeDistances(path);
+      final legLen = pcum[altEnd] - pcum[altStart];
+      final want = math.min(10, 17 - keep.length);
+      if (want > 0) {
+        var next = pcum[altStart] + legLen / (want + 1);
+        for (var k = altStart + 1; k < altEnd && keep.length < 17; k++) {
+          if (pcum[k] >= next) {
+            keep.add(k);
+            next += legLen / (want + 1);
+          }
+        }
+      }
+      final through = keep.where((k) => k > 0 && k < path.length - 1).toList()..sort();
+      final start = <String, dynamic>{'lat': path.first.lat, 'lon': path.first.lon};
+      if (headingDeg != null) {
+        start['heading'] = headingDeg.round();
+        start['heading_tolerance'] = 45;
+      }
+      final locations = <Map<String, dynamic>>[
+        start,
+        for (final k in through)
+          {
+            'lat': path[k].lat,
+            'lon': path[k].lon,
+            'type': 'through',
+            'heading': bearingDeg(path[k], path[k + 1]).round(),
+            'heading_tolerance': 45,
+          },
+        {'lat': path.last.lat, 'lon': path.last.lon},
+      ];
+      try {
+        final body = _body(path.first, path.last, headingDeg, exclude: exclude, locations: locations);
+        final r = _parse(await _post(body));
+        if ((r.totalM - pcum.last).abs() > pcum.last * 0.1 + 2000) continue; // didn't follow it
+        r.request = body;
+        out.add(r);
+      } on RoutingException catch (e) {
+        if (e.offline) rethrow;
+      } catch (_) {}
+    }
+    return out;
   }
 
   /// Lane guidance for [r] from OpenStreetMap lane data (asks the router
