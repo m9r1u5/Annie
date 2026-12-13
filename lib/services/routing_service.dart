@@ -112,6 +112,95 @@ class RoutingService {
   /// How wide to look for a highway near a "stay on the highway" via town.
   static const highwayViaM = 15000;
 
+  /// "Stay on the highway" looks for the best spot within this distance of the town.
+  static const highwayPickM = 10000.0;
+  final Map<String, ViaPoint> _hwPick = {};
+
+  /// For each "stay on the highway" town, picks the spot on the road towards
+  /// the town (within 10 km of it) from where the rest of the trip is
+  /// quickest, e.g. the N3/N2 interchange for Durban, so you never go further in.
+  Future<List<GeoPoint>> _pickHighwayVias(GeoPoint from, GeoPoint to, List<GeoPoint> vias) async {
+    bool open(GeoPoint v) => v is ViaPoint && v.highway && v.heading == null;
+    if (!vias.any(open)) return vias;
+    String k(GeoPoint g) => '${g.lat.toStringAsFixed(4)},${g.lon.toStringAsFixed(4)}';
+    final out = <GeoPoint>[];
+    for (var i = 0; i < vias.length; i++) {
+      final v = vias[i];
+      if (!open(v)) {
+        out.add(v);
+        continue;
+      }
+      final prev = i == 0 ? from : vias[i - 1];
+      final next = i == vias.length - 1 ? to : vias[i + 1];
+      final key = '${i == 0 ? '' : k(prev)}|${k(v)}|${k(next)}';
+      final pick = _hwPick[key] ?? await _pickHighwayPoint(prev, v, next);
+      if (pick != null) {
+        _hwPick[key] = pick;
+        out.add(pick);
+      } else {
+        out.add(v);
+      }
+    }
+    return out;
+  }
+
+  Future<ViaPoint?> _pickHighwayPoint(GeoPoint prev, GeoPoint v, GeoPoint next) async {
+    try {
+      final inbound = _parse(await _post(_body(prev, v, null)));
+      final pts = inbound.points, cum = inbound.cum;
+      final tAt = _timesAlong(inbound);
+      var cands = <int>[];
+      var last = -1e9;
+      for (var i = 1; i < pts.length - 1; i++) {
+        if (distanceM(pts[i], v) > highwayPickM || cum[i] - last < 1000) continue;
+        cands.add(i);
+        last = cum[i];
+      }
+      if (cands.isEmpty) return null;
+      if (cands.length > 12) {
+        final step = cands.length / 12;
+        cands = [for (var j = 0; j < 12; j++) cands[(j * step).floor()]];
+      }
+      ViaPoint? best;
+      var bestT = double.infinity;
+      for (final i in cands) {
+        final h = bearingDeg(pts[i], pts[i + 1]);
+        try {
+          final r = _parse(await _post(_body(pts[i], next, h)));
+          final total = tAt[i] + r.totalS;
+          if (total < bestT) {
+            bestT = total;
+            best = ViaPoint(pts[i].lat, pts[i].lon, highway: true, heading: h);
+          }
+        } on RoutingException catch (e) {
+          if (e.offline) rethrow;
+        } catch (_) {}
+      }
+      return best;
+    } on RoutingException catch (e) {
+      if (e.offline) rethrow;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Seconds from the start to each point of [r] (from its turn-by-turn times).
+  List<double> _timesAlong(RouteResult r) {
+    final t = List<double>.filled(r.points.length, 0);
+    final ms = r.maneuvers;
+    for (var m = 0; m < ms.length; m++) {
+      final a = ms[m].beginIndex.clamp(0, r.points.length - 1);
+      final b = (m + 1 < ms.length ? ms[m + 1].beginIndex : r.points.length - 1).clamp(a, r.points.length - 1);
+      final base = t[a];
+      final len = r.cum[b] - r.cum[a];
+      for (var i = a + 1; i <= b; i++) {
+        t[i] = base + (len <= 0 ? 0 : ms[m].timeS * (r.cum[i] - r.cum[a]) / len);
+      }
+    }
+    return t;
+  }
+
   /// A "via" town counts as passed if the route comes this close to it anyway.
   /// Big cities have their highways several km from the centre (Durban: N2/N3
   /// at EB Cloete), so routing to the centre would drive you into town.
@@ -148,6 +237,7 @@ class RoutingService {
   /// filled in so the app can warn you before you drive.
   Future<RouteResult> route(GeoPoint from, GeoPoint to, {double? headingDeg, List<GeoPoint> vias = const []}) async {
     vias = await _passVias(from, to, vias, headingDeg);
+    vias = await _pickHighwayVias(from, to, vias);
     final zones = settings.activeZones();
     final notes = <String>[];
     // A zone around your start or destination can't be avoided completely.
@@ -261,6 +351,7 @@ class RoutingService {
   Future<List<RouteResult>> routeOptions(GeoPoint from, GeoPoint to,
       {double? headingDeg, List<GeoPoint> vias = const []}) async {
     vias = await _passVias(from, to, vias, headingDeg);
+    vias = await _pickHighwayVias(from, to, vias);
     final zones = settings.activeZones();
     final notes = <String>[];
     final excludable = <ActiveZone>[];
@@ -492,7 +583,15 @@ class RoutingService {
             // "Stay on the highway": any motorway/N-road within 15 km counts,
             // so you pass a big city on its highways (e.g. N3/N2 past Durban).
             for (final v in vias)
-              if (v is ViaPoint && v.highway)
+              if (v is ViaPoint && v.heading != null)
+                {
+                  'lat': v.lat,
+                  'lon': v.lon,
+                  'type': 'through',
+                  'heading': v.heading!.round(),
+                  'heading_tolerance': 45,
+                }
+              else if (v is ViaPoint && v.highway)
                 {
                   'lat': v.lat,
                   'lon': v.lon,
@@ -741,5 +840,9 @@ class RoutingService {
 /// (motorway / N-road) instead of the nearest main road.
 class ViaPoint extends GeoPoint {
   final bool highway;
-  const ViaPoint(super.lat, super.lon, {this.highway = false});
+
+  /// Set once the exact spot on the highway has been chosen: pass here,
+  /// driving this way.
+  final double? heading;
+  const ViaPoint(super.lat, super.lon, {this.highway = false, this.heading});
 }
